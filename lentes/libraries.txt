@@ -1,0 +1,6 @@
+# Librerías que Wokwi instala para este proyecto
+Adafruit SSD1306
+Adafruit GFX Library
+Adafruit BusIO
+PubSubClient
+ArduinoJson

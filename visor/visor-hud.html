@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visor HUD</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=VT323&display=swap" rel="stylesheet">
+<!-- Cliente MQTT para el navegador (se conecta al broker por WebSocket) -->
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+  :root {
+    --bg: #0b0e11;
+    --panel: #141a1f;
+    --panel-2: #1b232a;
+    --line: #2a353e;
+    --text: #e8eef2;
+    --muted: #93a3ae;
+    --hud: #8fe3ff;
+    --ok: #3ecf8e;
+    --warn: #ffb547;
+    --bad: #ff6b5e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Space Grotesk', system-ui, sans-serif;
+  }
+  .wrap { max-width: 1320px; margin: 0 auto; padding: 24px 16px 40px; }
+  header {
+    display: flex; flex-wrap: wrap; gap: 12px 24px;
+    align-items: flex-end; justify-content: space-between; margin-bottom: 20px;
+  }
+  .kicker { font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+  h1 { margin: 4px 0 0; font-size: clamp(26px, 4vw, 36px); line-height: 1.1; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 7px 12px; border-radius: 999px; background: var(--panel);
+    border: 1px solid var(--line); font-size: 13px; color: var(--muted);
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 8px var(--bad); }
+  .dot.warn { background: var(--warn); }
+
+  .grid { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+  @media (max-width: 960px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 18px; }
+  .card h2 { margin: 0 0 12px; font-size: 13px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+
+  /* ---------- Vista a través del lente ---------- */
+  .scene {
+    position: relative; border-radius: 16px; overflow: hidden; aspect-ratio: 16 / 10;
+    background:
+      radial-gradient(ellipse 60% 30% at 70% 72%, rgba(255, 170, 90, .35), transparent 70%),
+      linear-gradient(180deg, #1d2b44 0%, #3b4a6b 38%, #c47a5a 62%, #2a2320 63%, #15110f 100%);
+  }
+  .skyline { position: absolute; left: 0; right: 0; bottom: 37%; height: 22%; display: flex; align-items: flex-end; gap: 1.2%; padding: 0 3%; opacity: .55; }
+  .skyline span { flex: 1; background: #0e0f14; border-radius: 2px 2px 0 0; }
+  .road { position: absolute; left: 50%; bottom: 0; width: 70%; height: 37%; transform: translateX(-50%); clip-path: polygon(44% 0, 56% 0, 100% 100%, 0 100%); background: linear-gradient(180deg, #262120, #120f0e); }
+  .road::after { content: ''; position: absolute; left: 50%; top: 0; bottom: 0; width: 1.2%; transform: translateX(-50%); background: repeating-linear-gradient(180deg, rgba(255, 220, 160, .55) 0 18px, transparent 18px 36px); }
+  .lens {
+    position: absolute; inset: 6% 5%; border-radius: 46% 46% 42% 42% / 40% 40% 52% 52%;
+    border: 2px solid rgba(255, 255, 255, .12);
+    background: linear-gradient(125deg, rgba(255, 255, 255, .09) 0%, rgba(255, 255, 255, 0) 32%, rgba(255, 255, 255, 0) 70%, rgba(255, 255, 255, .05) 100%);
+    box-shadow: inset 0 0 80px rgba(0, 0, 0, .45);
+  }
+  .hud {
+    position: absolute; right: 13%; top: 16%; width: 46%; aspect-ratio: 2 / 1;
+    color: var(--hud); font-family: 'VT323', monospace;
+    text-shadow: 0 0 6px var(--hud), 0 0 16px rgba(143, 227, 255, .35);
+    container-type: inline-size;
+    transition: opacity .3s;
+  }
+  .hud.off { opacity: .12; }
+  .hud-inner { position: absolute; inset: 0; display: flex; flex-direction: column; font-size: 7.2cqw; line-height: 1; }
+  .hud-main { flex: 1; min-height: 0; position: relative; }
+  .hud-bar { height: 17%; border-top: 1px solid rgba(143, 227, 255, .45); display: flex; align-items: center; justify-content: space-between; font-size: 6cqw; padding: 0 1cqw; }
+  .hud-dots { display: flex; gap: 2cqw; align-items: center; }
+  .hud-dots i { display: block; width: 1.6cqw; height: 1.6cqw; border-radius: 50%; border: 1px solid var(--hud); }
+  .hud-dots i.on { width: 5cqw; border-radius: 1cqw; background: var(--hud); }
+  .center { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 1cqw; }
+  .big { font-size: 26cqw; line-height: .85; }
+  .mid { font-size: 10cqw; }
+  .small { font-size: 6.2cqw; opacity: .85; }
+  .tiny { font-size: 5cqw; opacity: .6; }
+  .rule { height: 1px; background: rgba(143, 227, 255, .45); margin: 1.5cqw 0; }
+  .list { padding: 1cqw 1.5cqw; }
+  .row { display: flex; justify-content: space-between; gap: 2cqw; }
+  .banner, .alert { position: absolute; left: 0; right: 0; display: flex; align-items: center; justify-content: center; font-size: 6.2cqw; color: #04121a; background: var(--hud); text-shadow: none; }
+  .banner { top: 0; height: 17%; animation: drop .25s ease-out; }
+  .alert { bottom: 0; height: 17%; background: var(--warn); }
+  @keyframes drop { from { transform: translateY(-40%); opacity: 0; } to { transform: none; opacity: 1; } }
+
+  .gesture {
+    position: absolute; left: 4%; bottom: 6%; display: flex; align-items: center; gap: 10px;
+    padding: 10px 14px; border-radius: 12px; background: rgba(8, 12, 16, .72);
+    border: 1px solid rgba(255, 255, 255, .12); font-size: 14px; color: var(--text);
+    backdrop-filter: blur(6px);
+  }
+  .gesture svg { color: var(--hud); }
+  .gesture.flash { animation: flash .6s ease-out; }
+  @keyframes flash { 0% { box-shadow: 0 0 0 0 rgba(143, 227, 255, .8); } 100% { box-shadow: 0 0 0 16px rgba(143, 227, 255, 0); } }
+  .caption { margin-top: 10px; font-size: 13px; color: var(--muted); }
+
+  /* ---------- Panel del celular ---------- */
+  .stack { display: flex; flex-direction: column; gap: 20px; }
+  form { display: flex; flex-direction: column; gap: 10px; }
+  label { font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 5px; }
+  input, select {
+    font: inherit; font-size: 15px; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-height: 44px; width: 100%;
+  }
+  input:focus, select:focus { outline: 2px solid var(--hud); outline-offset: 1px; }
+  .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  button {
+    font: inherit; font-weight: 600; font-size: 15px; min-height: 44px; border-radius: 10px; cursor: pointer;
+    border: 1px solid transparent; background: var(--hud); color: #04121a; padding: 10px 14px;
+  }
+  button:hover { filter: brightness(1.08); }
+  button.ghost { background: transparent; color: var(--text); border-color: var(--line); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chips button { min-height: 36px; font-size: 13px; padding: 6px 10px; font-weight: 500; }
+  .check { flex-direction: row; align-items: center; gap: 8px; }
+  .check input { width: 18px; min-height: 18px; }
+  .log { font-family: 'VT323', monospace; font-size: 17px; line-height: 1.25; max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+  .log div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .log .t { color: var(--muted); }
+  .log .topic { color: var(--hud); }
+  .log .err { color: var(--bad); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div>
+      <div class="kicker">TP Final IoT · Visor en vivo</div>
+      <h1>Lentes HUD + Pulsera de gestos</h1>
+    </div>
+    <div class="pills" aria-live="polite">
+      <span class="pill"><span class="dot" id="dotBroker"></span>Broker <strong id="txtBroker">conectando…</strong></span>
+      <span class="pill"><span class="dot" id="dotLentes"></span>Lentes <strong id="txtLentes">sin datos</strong></span>
+      <span class="pill"><span class="dot" id="dotPulsera"></span>Pulsera <strong id="txtPulsera">sin datos</strong></span>
+    </div>
+  </header>
+
+  <div class="grid">
+
+    <section class="card" aria-label="Vista a través de los lentes">
+      <h2>Lo que ve el usuario</h2>
+      <div class="scene" role="img" aria-label="Vista a través del lente con el HUD superpuesto">
+        <div class="skyline" aria-hidden="true">
+          <span style="height:55%"></span><span style="height:80%"></span><span style="height:40%"></span><span style="height:95%"></span><span style="height:60%"></span><span style="height:70%"></span><span style="height:35%"></span><span style="height:85%"></span><span style="height:50%"></span><span style="height:65%"></span>
+        </div>
+        <div class="road" aria-hidden="true"></div>
+        <div class="lens" aria-hidden="true"></div>
+        <div class="hud" id="hud"><div class="hud-inner" id="hudInner"></div></div>
+        <div class="gesture" id="gesture">
+          <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="12" height="16" rx="4"></rect><path d="M9 2h6M9 22h6"></path></svg>
+          <span>Último gesto: <strong id="txtGesto">—</strong></span>
+        </div>
+      </div>
+      <p class="caption">La pantalla copia en vivo lo que muestran los lentes de Wokwi (tópico <code>santiago-hud/lentes/pantalla</code>). Abrí el visor antes de mandar notificaciones para que las listas coincidan.</p>
+    </section>
+
+    <div class="stack">
+
+      <section class="card" aria-label="Enviar notificación">
+        <h2>Celular · Notificación</h2>
+        <form id="formNotif">
+          <div class="two">
+            <label>App
+              <select id="nApp">
+                <option>WhatsApp</option><option>Telegram</option><option>Calendario</option><option>Llamada</option><option>Mail</option>
+              </select>
+            </label>
+            <label>De
+              <input id="nDe" maxlength="18" value="Mamá" required>
+            </label>
+          </div>
+          <label>Texto
+            <input id="nTexto" maxlength="60" value="¿Venís el domingo?" required>
+          </label>
+          <div class="chips" aria-label="Ejemplos rápidos">
+            <button type="button" class="ghost" data-app="Calendario" data-de="Facultad" data-texto="Entrega TP IoT 23:59">Facultad</button>
+            <button type="button" class="ghost" data-app="Llamada" data-de="Trabajo" data-texto="Llamada perdida">Llamada</button>
+            <button type="button" class="ghost" data-app="WhatsApp" data-de="Juan" data-texto="Llego en 10">Juan</button>
+          </div>
+          <button type="submit">Enviar a los lentes</button>
+        </form>
+      </section>
+
+      <section class="card" aria-label="Enviar clima">
+        <h2>Celular · Clima</h2>
+        <form id="formClima">
+          <div class="two">
+            <label>Temperatura (°C)
+              <input id="cTemp" type="number" min="-30" max="60" value="31" required>
+            </label>
+            <label>Índice UV
+              <select id="cUv"><option>BAJO</option><option>MEDIO</option><option selected>ALTO</option><option>MUY ALTO</option></select>
+            </label>
+          </div>
+          <label>Descripción
+            <input id="cDesc" maxlength="18" value="Soleado" required>
+          </label>
+          <button type="submit">Actualizar clima</button>
+        </form>
+      </section>
+
+      <section class="card" aria-label="Mensajes MQTT">
+        <h2>Tráfico MQTT</h2>
+        <div class="log" id="log" aria-live="polite"></div>
+      </section>
+
+    </div>
+  </div>
+</div>
+
+<script>
+// =====================================================================
+//  VISOR WEB - Lentes HUD + Pulsera de gestos
+//  Tercer cliente del sistema IoT: se conecta al mismo broker que los
+//  ESP32 de Wokwi (por WebSocket), escucha todos los tópicos del
+//  proyecto, dibuja en grande lo que muestran los lentes y hace de
+//  "celular" (manda notificaciones y clima).
+// =====================================================================
+
+const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+const P = 'santiago-hud';
+const APPS = ['RELOJ', 'MENSAJES', 'CLIMA', 'ESTADO'];
+const TIMEOUT_PULSERA_MS = 12000;   // mismo criterio que los lentes
+const MAX_NOTIFS = 5;               // mismo límite que los lentes
+
+// ---------- Estado (copia de lo que saben los lentes) ----------
+const st = {
+  pantalla: { app: 'RELOJ', detalle: false, notif: 0, apagada: false },
+  notifs: [],
+  clima: null,
+  pulsera: { datos: false, conectada: false, sensor: '-', ultimo: 0 },
+  lentes: null,          // 'conectados' | 'desconectados' | null
+  aviso: '', avisoHasta: 0,
+  broker: false
+};
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = (n) => String(n).padStart(2, '0');
+
+// ---------- Registro de mensajes ----------
+function log(topic, text, isError) {
+  const d = new Date();
+  const row = document.createElement('div');
+  row.innerHTML = '<span class="t">' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + '</span> ' +
+    '<span class="' + (isError ? 'err' : 'topic') + '">' + esc(topic.replace(P + '/', '')) + '</span> ' + esc(text);
+  const box = $('log');
+  box.prepend(row);
+  while (box.children.length > 40) box.lastChild.remove();
+}
+
+// ---------- Conexión MQTT ----------
+// Si la librería no cargó (sin internet), el visor igual se dibuja y avisa.
+const client = (typeof mqtt !== 'undefined')
+  ? mqtt.connect(BROKER, {
+      clientId: 'visor-' + Math.random().toString(16).slice(2, 8),
+      reconnectPeriod: 3000,
+      connectTimeout: 8000
+    })
+  : { on() {}, publish() { log(P + '/visor', 'no se pudo enviar: sin librería MQTT', true); } };
+if (typeof mqtt === 'undefined') setTimeout(() => log(P + '/visor', 'no cargó la librería MQTT: revisá la conexión a internet', true), 0);
+
+client.on('connect', () => {
+  st.broker = true;
+  client.subscribe(P + '/#');      // todos los tópicos del proyecto
+  log(P + '/visor', 'conectado al broker');
+  render();
+});
+client.on('close', () => { st.broker = false; render(); });
+client.on('error', (e) => log(P + '/visor', 'error: ' + e.message, true));
+
+client.on('message', (topic, payload) => {
+  const text = payload.toString();
+  let data;
+  try { data = JSON.parse(text); }
+  catch (e) { log(topic, 'mensaje inválido: ' + text, true); return; }  // igual que los lentes: se descarta
+  log(topic, text);
+
+  if (topic === P + '/lentes/pantalla') {
+    st.pantalla = Object.assign(st.pantalla, data);
+  } else if (topic === P + '/lentes/estado') {
+    st.lentes = data.estado || null;
+  } else if (topic === P + '/lentes/notif') {
+    st.notifs.unshift({ app: data.app || 'MENSAJE', de: data.de || '?', texto: data.texto || '' });
+    st.notifs = st.notifs.slice(0, MAX_NOTIFS);
+    st.aviso = 'NUEVO: ' + (data.app || 'MENSAJE').toUpperCase();
+    st.avisoHasta = Date.now() + 3000;
+  } else if (topic === P + '/lentes/clima') {
+    st.clima = data;
+  } else if (topic === P + '/pulsera/estado') {
+    st.pulsera.datos = true;
+    st.pulsera.conectada = data.estado === 'conectada';
+    st.pulsera.sensor = data.sensor || '-';
+    st.pulsera.ultimo = Date.now();
+  } else if (topic === P + '/pulsera/gesto') {
+    $('txtGesto').textContent = data.gesto || '—';
+    const g = $('gesture');
+    g.classList.remove('flash'); void g.offsetWidth; g.classList.add('flash');
+  }
+  render();
+});
+
+// ---------- Fallas (misma lógica y prioridad que los lentes) ----------
+function alertaActual() {
+  if (st.lentes === 'desconectados') return 'LENTES DESCONECTADOS';
+  const p = st.pulsera;
+  if (p.conectada && Date.now() - p.ultimo > TIMEOUT_PULSERA_MS) p.conectada = false;  // latido perdido
+  if (p.datos && !p.conectada) return 'PULSERA DESCONECTADA';
+  if (p.datos && p.sensor !== 'ok') return 'FALLA SENSOR PULSERA';
+  return '';
+}
+
+// ---------- Dibujo del HUD ----------
+function hudApp() {
+  const s = st.pantalla, n = st.notifs;
+  if (s.detalle && n.length) {
+    const m = n[Math.min(s.notif, n.length - 1)];
+    return '<div class="list"><div class="row"><span>' + esc(m.app.toUpperCase()) + '</span><span>' + (Math.min(s.notif, n.length - 1) + 1) + '/' + n.length + '</span></div>' +
+      '<div class="rule"></div><div class="small">' + esc(m.de) + ':</div>' +
+      '<div class="mid" style="margin-top:2cqw">' + esc(m.texto) + '</div></div>';
+  }
+  if (s.app === 'RELOJ') {
+    const d = new Date();
+    const dias = ['DOM', 'LUN', 'MAR', 'MIÉ', 'JUE', 'VIE', 'SÁB'];
+    const meses = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
+    return '<div class="center"><div class="big">' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + '</div>' +
+      '<div class="small">' + dias[d.getDay()] + ' ' + d.getDate() + ' ' + meses[d.getMonth()] + '</div>' +
+      '<div class="tiny">' + n.length + ' mensajes</div></div>';
+  }
+  if (s.app === 'MENSAJES') {
+    if (!n.length) return '<div class="list"><div>MENSAJES</div><div class="rule"></div><div class="small" style="text-align:center;margin-top:6cqw">Sin mensajes</div></div>';
+    return '<div class="list"><div>MENSAJES</div><div class="rule"></div>' +
+      n.slice(0, 3).map((m) => '<div class="small" style="margin-bottom:1.6cqw">' + esc(m.app.toUpperCase()) + ': ' + esc(m.de) + '</div>').join('') + '</div>';
+  }
+  if (s.app === 'CLIMA') {
+    if (!st.clima) return '<div class="center"><div class="mid">CLIMA</div><div class="small">Sin datos todavía</div></div>';
+    return '<div class="center"><div class="big">' + esc(st.clima.temp) + '°C</div>' +
+      '<div class="small">' + esc(String(st.clima.desc || '').toUpperCase()) + '</div>' +
+      '<div class="tiny">UV ' + esc(st.clima.uv || '-') + '</div></div>';
+  }
+  const p = st.pulsera;
+  const pul = !p.datos ? 'sin datos' : p.conectada ? 'OK' : 'DESCONECTADA';
+  return '<div class="list"><div>ESTADO DEL SISTEMA</div><div class="rule"></div>' +
+    '<div class="small">PULSERA: ' + pul + '</div>' +
+    '<div class="small" style="margin-top:1.4cqw">SENSOR: ' + esc(p.datos && p.conectada ? p.sensor : '-') + '</div>' +
+    '<div class="small" style="margin-top:1.4cqw">MQTT: ' + (st.broker ? 'OK' : 'SIN CONEXIÓN') + '</div></div>';
+}
+
+function render() {
+  const s = st.pantalla;
+  const alerta = alertaActual();
+  const idx = Math.max(0, APPS.indexOf(s.app));
+  let html = '<div class="hud-main">' + hudApp() + '</div>';
+  if (!s.detalle) {
+    html += '<div class="hud-bar"><span>‹ ' + APPS[(idx + 3) % 4] + '</span><span class="hud-dots">' +
+      APPS.map((a, i) => '<i class="' + (i === idx ? 'on' : '') + '"></i>').join('') +
+      '</span><span>' + APPS[(idx + 1) % 4] + ' ›</span></div>';
+  }
+  if (alerta) html += '<div class="alert">' + alerta + '</div>';
+  if (Date.now() < st.avisoHasta) html += '<div class="banner">' + esc(st.aviso) + '</div>';
+  $('hudInner').innerHTML = html;
+  $('hud').classList.toggle('off', !!s.apagada);
+
+  // Indicadores de estado
+  setPill('Broker', st.broker ? 'ok' : 'bad', st.broker ? 'conectado' : 'sin conexión');
+  setPill('Lentes', st.lentes === 'conectados' ? 'ok' : st.lentes ? 'bad' : '', st.lentes || 'sin datos');
+  const p = st.pulsera;
+  setPill('Pulsera', !p.datos ? '' : !p.conectada ? 'bad' : p.sensor === 'ok' ? 'ok' : 'warn',
+    !p.datos ? 'sin datos' : !p.conectada ? 'desconectada' : 'sensor ' + p.sensor);
+}
+function setPill(name, cls, text) {
+  $('dot' + name).className = 'dot ' + cls;
+  $('txt' + name).textContent = text;
+}
+
+// Reloj, fin del aviso y latido de la pulsera: se revisan cada segundo
+setInterval(render, 1000);
+render();
+
+// ---------- El "celular": publicar notificaciones y clima ----------
+$('formNotif').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const msg = { app: $('nApp').value, de: $('nDe').value.trim(), texto: $('nTexto').value.trim() };
+  client.publish(P + '/lentes/notif', JSON.stringify(msg));
+});
+document.querySelectorAll('.chips button').forEach((b) => b.addEventListener('click', () => {
+  $('nApp').value = b.dataset.app; $('nDe').value = b.dataset.de; $('nTexto').value = b.dataset.texto;
+}));
+$('formClima').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const msg = { temp: Number($('cTemp').value), desc: $('cDesc').value.trim(), uv: $('cUv').value };
+  client.publish(P + '/lentes/clima', JSON.stringify(msg), { retain: true });  // retained, como en HiveMQ
+});
+</script>
+</body>
+</html>
